@@ -1,0 +1,104 @@
+name: uptime-watchdog
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Отправить тестовое сообщение в Telegram"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # для keepalive-коммита (см. последний step)
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Состояние прошлого прогона (up/down по каждому эндпоинту) — в cache.
+      # Ключ уникален на каждый run (cache immutable), restore-keys берёт
+      # самый свежий.
+      - name: Restore previous state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: uptime-state-${{ github.run_id }}
+          restore-keys: uptime-state-
+
+      - name: Check endpoints and alert on transitions
+        env:
+          TG_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT: "189007084"
+          TEST_ALERT: ${{ inputs.test_alert }}
+        run: |
+          set -u
+          mkdir -p state
+
+          send_tg() {
+            curl -s --max-time 15 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              --data-urlencode chat_id="${TG_CHAT}" \
+              --data-urlencode text="$1" >/dev/null
+          }
+
+          if [ "${TEST_ALERT}" = "true" ]; then
+            send_tg "🧪 SweetBite watchdog: тестовое сообщение. Внешний uptime-мониторинг работает."
+          fi
+
+          names=(frontend api db)
+          urls=(
+            "https://sweetbite.ru"
+            "https://api.sweetbite.ru/health"
+            "https://api.sweetbite.ru/health/db"
+          )
+
+          alerts=""
+          recovers=""
+          for i in "${!names[@]}"; do
+            name="${names[$i]}"; url="${urls[$i]}"
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+              --retry 2 --retry-delay 10 --retry-all-errors "$url" || echo 000)
+            # 2xx/3xx = живой (корень фронта отвечает редиректом)
+            case "$code" in 2*|3*) now=up ;; *) now=down ;; esac
+            prev=$(cat "state/$name" 2>/dev/null || echo up)
+            echo "$name: http=$code state=$now prev=$prev"
+            if [ "$now" != "$prev" ]; then
+              if [ "$now" = down ]; then
+                alerts="${alerts}🔴 ${name} недоступен (HTTP ${code}): ${url}"$'\n'
+              else
+                recovers="${recovers}✅ ${name} снова работает: ${url}"$'\n'
+              fi
+            fi
+            echo "$now" > "state/$name"
+          done
+
+          msg="${alerts}${recovers}"
+          if [ -n "$msg" ]; then
+            send_tg "SweetBite uptime:"$'\n'"$msg"
+          fi
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: uptime-state-${{ github.run_id }}
+
+      # GitHub отключает cron в репо без активности 60 дней — раз в месяц
+      # делаем пустой коммит, чтобы «сторож» не уснул.
+      - name: Keepalive commit (1-го числа, ночным прогоном)
+        if: github.event_name == 'schedule'
+        run: |
+          if [ "$(date -u +%d%H%M)" \< "010010" ]; then
+            git config user.name "watchdog-keepalive"
+            git config user.email "actions@github.com"
+            git commit --allow-empty -m "keepalive: $(date -u +%Y-%m)"
+            git push
+          fi
